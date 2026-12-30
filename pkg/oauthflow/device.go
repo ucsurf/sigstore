@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -108,19 +107,17 @@ func (d *DeviceFlowTokenGetter) deviceFlow(p *oidc.Provider, clientID, redirectU
 	if err != nil {
 		return "", err
 	}
-	/* #nosec */
-	resp, err := http.PostForm(codeURL, data)
-	if err != nil {
+	if err := checkEndpoint(codeURL); err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	tokenURL := p.Endpoint().TokenURL
+	if err := checkEndpoint(tokenURL); err != nil {
+		return "", err
+	}
 
-	b, err := io.ReadAll(resp.Body)
+	b, err := postForm(codeURL, data)
 	if err != nil {
 		return "", err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("%s: %s", resp.Status, b)
 	}
 
 	parsed := deviceResp{}
@@ -138,8 +135,14 @@ func (d *DeviceFlowTokenGetter) deviceFlow(p *oidc.Provider, clientID, redirectU
 	if uri == "" {
 		uri = parsed.VerificationURI
 	}
-	d.MessagePrinter(fmt.Sprintf("Enter the verification code %s in your browser at: %s", parsed.UserCode, uri))
+	// The code and URI come from the server: keep control characters (such as
+	// terminal escape sequences) out of what the user is shown.
+	d.MessagePrinter(fmt.Sprintf("Enter the verification code %s in your browser at: %s", sanitizeForDisplay(parsed.UserCode), sanitizeForDisplay(uri)))
 	d.MessagePrinter(fmt.Sprintf("Code will be valid for %d seconds", parsed.ExpiresIn))
+
+	// RFC 8628 section 3.5: stop polling once the device code has expired.
+	var waited time.Duration
+	expiresIn := time.Duration(parsed.ExpiresIn) * time.Second
 
 	for {
 		// Some providers use a secret here, we don't need for sigstore oauth one so leave it off.
@@ -151,14 +154,9 @@ func (d *DeviceFlowTokenGetter) deviceFlow(p *oidc.Provider, clientID, redirectU
 			"code_verifier": []string{pkce.Value},
 		}
 
-		/* #nosec */
-		resp, err := http.PostForm(p.Endpoint().TokenURL, data)
-		if err != nil {
-			return "", err
-		}
-		defer resp.Body.Close()
-
-		b, err := io.ReadAll(resp.Body)
+		// The token endpoint answers pending polls with 400, so read the body
+		// whatever the status.
+		b, err := postFormAnyStatus(tokenURL, data)
 		if err != nil {
 			return "", err
 		}
@@ -171,18 +169,53 @@ func (d *DeviceFlowTokenGetter) deviceFlow(p *oidc.Provider, clientID, redirectU
 			d.MessagePrinter("Token received!")
 			return tr.IDToken, nil
 		}
+		var wait time.Duration
 		switch tr.Error {
 		case "access_denied", "expired_token":
-			return "", fmt.Errorf("error obtaining token: %s", tr.Error)
+			return "", fmt.Errorf("error obtaining token: %s", sanitizeForDisplay(tr.Error))
 		case "authorization_pending":
-			d.Sleeper(time.Duration(parsed.Interval) * time.Second)
+			wait = time.Duration(parsed.Interval) * time.Second
 		case "slow_down":
 			// Add ten seconds if we got told to slow down
-			d.Sleeper(time.Duration(parsed.Interval)*time.Second + 10*time.Second)
+			wait = time.Duration(parsed.Interval)*time.Second + 10*time.Second
 		default:
-			return "", fmt.Errorf("unexpected error in device flow: %s", tr.Error)
+			return "", fmt.Errorf("unexpected error in device flow: %s", sanitizeForDisplay(tr.Error))
 		}
+		if expiresIn > 0 && waited+wait > expiresIn {
+			return "", fmt.Errorf("error obtaining token: device code expired after %d seconds", parsed.ExpiresIn)
+		}
+		d.Sleeper(wait)
+		waited += wait
 	}
+}
+
+// postForm sends data to endpoint and returns the body of a 200 response.
+func postForm(endpoint string, data url.Values) ([]byte, error) {
+	resp, err := flowHTTPClient.PostForm(endpoint, data)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	b, err := readResponseBody(resp)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, statusError(resp, b)
+	}
+	return b, nil
+}
+
+// postFormAnyStatus sends data to endpoint and returns the response body,
+// closing it before returning so that polling does not hold connections open.
+func postFormAnyStatus(endpoint string, data url.Values) ([]byte, error) {
+	resp, err := flowHTTPClient.PostForm(endpoint, data)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return readResponseBody(resp)
 }
 
 // GetIDToken gets an OIDC ID Token from the specified provider using the device code grant flow
@@ -215,23 +248,9 @@ func (d *DeviceFlowTokenGetter) CodeURL() (string, error) {
 	}
 
 	wellKnown := strings.TrimSuffix(d.Issuer, "/") + "/.well-known/openid-configuration"
-	/* #nosec */
-	httpClient := &http.Client{
-		Timeout: 3 * time.Second,
-	}
-	resp, err := httpClient.Get(wellKnown)
+	body, err := getDiscoveryDocument(wellKnown)
 	if err != nil {
 		return "", err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("unable to read response body: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("%s: %s", resp.Status, body)
 	}
 
 	providerConfig := struct {
@@ -243,7 +262,7 @@ func (d *DeviceFlowTokenGetter) CodeURL() (string, error) {
 	}
 
 	if d.Issuer != providerConfig.Issuer {
-		return "", fmt.Errorf("oidc: issuer did not match the issuer returned by provider, expected %q got %q", d.Issuer, providerConfig.Issuer)
+		return "", fmt.Errorf("oidc: issuer did not match the issuer returned by provider, expected %q got %q", d.Issuer, sanitizeForDisplay(providerConfig.Issuer))
 	}
 
 	if providerConfig.DeviceEndpoint == "" {
@@ -252,4 +271,26 @@ func (d *DeviceFlowTokenGetter) CodeURL() (string, error) {
 
 	d.codeURL = providerConfig.DeviceEndpoint
 	return d.codeURL, nil
+}
+
+// getDiscoveryDocument fetches an OpenID Provider configuration document.
+func getDiscoveryDocument(wellKnown string) ([]byte, error) {
+	/* #nosec */
+	httpClient := &http.Client{
+		Timeout: 3 * time.Second,
+	}
+	resp, err := httpClient.Get(wellKnown)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := readResponseBody(resp)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, statusError(resp, body)
+	}
+	return body, nil
 }

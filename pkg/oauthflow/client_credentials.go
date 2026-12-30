@@ -19,11 +19,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
@@ -36,23 +33,9 @@ func (d *DefaultFlowClientCredentials) CodeURL() (string, error) {
 	}
 
 	wellKnown := strings.TrimSuffix(d.Issuer, "/") + "/.well-known/openid-configuration"
-	/* #nosec */
-	httpClient := &http.Client{
-		Timeout: 3 * time.Second,
-	}
-	resp, err := httpClient.Get(wellKnown)
+	body, err := getDiscoveryDocument(wellKnown)
 	if err != nil {
 		return "", err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("unable to read response body: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("%s: %s", resp.Status, body)
 	}
 
 	providerConfig := struct {
@@ -64,7 +47,7 @@ func (d *DefaultFlowClientCredentials) CodeURL() (string, error) {
 	}
 
 	if d.Issuer != providerConfig.Issuer {
-		return "", fmt.Errorf("oidc: issuer did not match the issuer returned by provider, expected %q got %q", d.Issuer, providerConfig.Issuer)
+		return "", fmt.Errorf("oidc: issuer did not match the issuer returned by provider, expected %q got %q", d.Issuer, sanitizeForDisplay(providerConfig.Issuer))
 	}
 
 	if providerConfig.TokenEndpoint == "" {
@@ -104,19 +87,13 @@ func (d *DefaultFlowClientCredentials) clientCredentialsFlow(_ *oidc.Provider, c
 	if err != nil {
 		return "", err
 	}
-	/* #nosec */
-	resp, err := http.PostForm(codeURL, data)
-	if err != nil {
+	// The client secret is sent in the request body: never send it in cleartext.
+	if err := checkEndpoint(codeURL); err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-
-	b, err := io.ReadAll(resp.Body)
+	b, err := postForm(codeURL, data)
 	if err != nil {
 		return "", err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("%s: %s", resp.Status, b)
 	}
 
 	tr := tokenResp{}
@@ -129,7 +106,7 @@ func (d *DefaultFlowClientCredentials) clientCredentialsFlow(_ *oidc.Provider, c
 		return tr.IDToken, nil
 	}
 
-	return "", fmt.Errorf("unexpected error in client flow: %s", tr.Error)
+	return "", fmt.Errorf("unexpected error in client flow: %s", sanitizeForDisplay(tr.Error))
 }
 
 // GetIDToken gets an OIDC ID Token from the specified provider using the Client Credentials Grant flow
